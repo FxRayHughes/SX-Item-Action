@@ -1,6 +1,7 @@
 package top.maplex.sxitemaction.listener
 
 import org.bukkit.Bukkit
+import org.bukkit.Material
 import org.bukkit.entity.Entity
 import org.bukkit.entity.Player
 import org.bukkit.event.Event
@@ -9,8 +10,10 @@ import org.bukkit.event.block.Action
 import org.bukkit.event.block.BlockBreakEvent
 import org.bukkit.event.block.BlockPlaceEvent
 import org.bukkit.event.entity.EntityDamageByEntityEvent
+import org.bukkit.event.entity.EntityDamageEvent
 import org.bukkit.event.entity.EntityPickupItemEvent
 import org.bukkit.event.player.PlayerDropItemEvent
+import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.event.player.PlayerInteractEntityEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.player.PlayerAnimationEvent
@@ -27,6 +30,8 @@ import top.maplex.sxitemaction.action.ActionRepository
 import top.maplex.sxitemaction.action.ActionTrigger
 import top.maplex.sxitemaction.script.ScriptExecutor
 import top.maplex.sxitemaction.sxitem.SXItemGateway
+import java.lang.reflect.Method
+import java.util.UUID
 import java.util.concurrent.Executor
 
 /**
@@ -75,6 +80,18 @@ object ItemActionListener {
         dispatch(player, player.inventory.itemInMainHand, event, ActionTrigger.ATTACK)
     }
 
+    /**
+     * 受击时判断本次伤害是否被格挡。监听 EntityDamageEvent 而不是实体伤害子类，
+     * 让方块爆炸等非实体来源也能进入判断；攻击方的 ATTACK 仍由 onAttack 处理，两者互不覆盖。
+     */
+    @SubscribeEvent
+    fun onBlockSuccess(event: EntityDamageEvent) {
+        val player = event.entity as? Player ?: return
+        if (!isBlockedDamage(event, player)) return
+        val item = blockingItem(player) ?: return
+        dispatch(player, item, event, ActionTrigger.BLOCK_SUCCESS)
+    }
+
     @SubscribeEvent
     fun onBlockBreak(event: BlockBreakEvent) =
         dispatch(event.player, event.player.inventory.itemInMainHand, event, ActionTrigger.BLOCK_BREAK)
@@ -105,6 +122,33 @@ object ItemActionListener {
     fun onSwap(event: PlayerSwapHandItemsEvent) {
         event.mainHandItem?.let { dispatch(event.player, it, event, ActionTrigger.SWAP_TO_MAINHAND) }
         event.offHandItem?.let { dispatch(event.player, it, event, ActionTrigger.SWAP_TO_OFFHAND) }
+    }
+
+    /** 玩家退出后在线列表不再包含它，需要主动清理格挡状态，避免集合随会话累积。 */
+    @SubscribeEvent
+    fun onQuit(event: PlayerQuitEvent) {
+        blockingPlayers.remove(event.player.uniqueId)
+    }
+
+    /**
+     * Bukkit 没有举盾事件，因此按 tick 轮询格挡状态并只在上升沿触发一次，
+     * 持续举盾不会重复执行。轮询也让盾牌在主手或副手、以及 1.21.5+ 由 blocks_attacks
+     * 组件赋予格挡能力的物品都由服务端自己判定，不需要本插件猜测可格挡材质。
+     *
+     * 状态集合只在主线程访问：定时任务默认同步，退出事件也在主线程回调。
+     */
+    @Schedule(period = 1)
+    fun onBlockingScan() {
+        Bukkit.getOnlinePlayers().forEach { player ->
+            val id = player.uniqueId
+            if (!player.isBlocking) {
+                blockingPlayers.remove(id)
+                return@forEach
+            }
+            if (!blockingPlayers.add(id)) return@forEach
+            val item = blockingItem(player) ?: return@forEach
+            dispatch(player, item, BlockingEvent, ActionTrigger.BLOCKING)
+        }
     }
 
     /**
@@ -156,6 +200,49 @@ object ItemActionListener {
     }
 
     /**
+     * 判断本次伤害是否真的被格挡下来。
+     *
+     * BLOCKING 伤害修正器是服务端自己算出的减免量，能读到时最准确：非零说明格挡生效，
+     * 零说明虽然举着盾但这次伤害没被挡住（例如背后受击），此时不触发。只有在服务端完全
+     * 不提供该修正器时才退回举盾状态判断，代价是这类服务端上背后受击也会算作格挡成功。
+     */
+    private fun isBlockedDamage(event: EntityDamageEvent, player: Player): Boolean {
+        val reduction = runCatching {
+            if (event.isApplicable(EntityDamageEvent.DamageModifier.BLOCKING)) {
+                event.getDamage(EntityDamageEvent.DamageModifier.BLOCKING)
+            } else {
+                null
+            }
+        }.getOrNull()
+        if (reduction != null) return reduction != 0.0
+        return player.isBlocking
+    }
+
+    /**
+     * 取得玩家正在用于格挡的物品。
+     *
+     * 优先读取服务端给出的"正在使用的物品"，它直接对应实际举起的那只手。该方法在旧版本
+     * Bukkit 上不存在，此时退回主手优先的盾牌判定：原版右键也是先尝试主手，主手不可用才用副手。
+     */
+    private fun blockingItem(player: Player): ItemStack? {
+        activeItem(player)?.let { return it }
+        val mainHand = player.inventory.itemInMainHand
+        if (isShield(mainHand)) return mainHand
+        val offHand = player.inventory.itemInOffHand
+        if (isShield(offHand)) return offHand
+        return null
+    }
+
+    private fun activeItem(player: Player): ItemStack? {
+        val method = activeItemMethod ?: return null
+        val item = runCatching { method.invoke(player) as? ItemStack }.getOrNull() ?: return null
+        return item.takeIf { it.type != Material.AIR }
+    }
+
+    /** 比较材质名而不是枚举常量，避免产物绑定某个版本的 Material 定义。 */
+    private fun isShield(item: ItemStack?): Boolean = item != null && item.type.name == "SHIELD"
+
+    /**
      * 以实体眼睛为起点进行有限距离射线采样。Bukkit 1.12 没有统一的实体射线 API，
      * 使用小半径邻域既兼容旧 API，也能覆盖玩家准星落在实体边缘的情况。
      */
@@ -181,11 +268,28 @@ object ItemActionListener {
     private const val SWING_SAMPLE_RADIUS = 0.55
     private const val SWING_SAMPLE_STEP = 0.15
 
+    /** 已经触发过格挡动作的玩家，用于只在举盾的那一刻执行一次。 */
+    private val blockingPlayers = hashSetOf<UUID>()
+
+    /** 不同版本暴露的方法名不一致，解析一次后复用；都不存在时为 null 并走材质判定。 */
+    private val activeItemMethod: Method? by lazy {
+        sequenceOf("getActiveItem", "getItemInUse")
+            .mapNotNull { name -> runCatching { Player::class.java.getMethod(name) }.getOrNull() }
+            .firstOrNull()
+    }
+
     /** 定时入口没有原生 Bukkit 事件，使用稳定单例作为脚本中的 `event` 值。 */
     private object TimerEvent : Event() {
         private val handlers = HandlerList()
 
         /** Bukkit Event 协议要求每种事件暴露稳定的 HandlerList，即使该事件只作为脚本上下文。 */
+        override fun getHandlers(): HandlerList = handlers
+    }
+
+    /** 举盾同样来自状态轮询而非原生事件；它不可取消，脚本中的 `cancel` 对该入口无效。 */
+    private object BlockingEvent : Event() {
+        private val handlers = HandlerList()
+
         override fun getHandlers(): HandlerList = handlers
     }
 }

@@ -11,6 +11,8 @@ enum class ActionTrigger(vararg val aliases: String) {
     RIGHT_CLICK("on-right-click", "on_right_click", "onRightClick"),
     RIGHT_CLICK_ENTITY("on-right-click-entity", "on_right_click_entity", "onRightClickEntity"),
     ATTACK("on-attack", "on_attack", "onAttack"),
+    BLOCKING("on-blocking", "on_blocking", "onBlocking", "on-shield-block", "on_shield_block", "onShieldBlock"),
+    BLOCK_SUCCESS("on-block-success", "on_block_success", "onBlockSuccess", "on-blocked", "on_blocked", "onBlocked"),
     BLOCK_BREAK("on-block-break", "on_block_break", "onBlockBreak"),
     BLOCK_PLACE("on-block-place", "on_block_place", "onBlockPlace"),
     ITEM_BREAK("on-item-break", "on_item_break", "onItemBreak"),

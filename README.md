@@ -215,6 +215,8 @@ Action:
 | `on-right-click` | 主手右键空气或方块 |
 | `on-right-click-entity` | 主手右键实体 |
 | `on-attack` | 使用主手物品攻击实体 |
+| `on-blocking` | 举起该物品开始格挡 |
+| `on-block-success` | 格挡状态下成功挡下一次伤害 |
 | `on-block-break` | 使用物品破坏方块 |
 | `on-block-place` | 放置物品对应的方块 |
 | `on-item-break` | 物品耐久耗尽并损坏 |
@@ -226,6 +228,26 @@ Action:
 | `on-timer` | 玩家背包持有该物品时每秒执行一次 |
 
 定时动作会按玩家和 SX-Item 物品编号去重。同一玩家背包中放置多件相同编号的物品，也只会每秒执行一次。
+
+### 格挡触发器
+
+```yaml
+Action:
+  on-blocking:
+    engine: fluxon
+    script: |-
+      &player.sendMessage("§7举盾")
+  on-block-success:
+    engine: fluxon
+    script: |-
+      &player.sendMessage("§a挡下了这一击")
+```
+
+两个入口都使用玩家实际举起的那件物品，主手和副手的盾牌都支持，1.21.5 以后由 `blocks_attacks` 组件获得格挡能力的非盾牌物品同样有效。
+
+`on-blocking` 由举盾状态变化触发，每次举盾只执行一次；按住右键期间不会重复执行，松开后再次举盾才会再触发。它没有对应的原版事件，因此 `cancel` 字段和 `context.cancelEvent()` 在这个入口无效，脚本里的 `event` 是一个只用于保持上下文结构的占位事件。
+
+`on-block-success` 的 `event` 是本次 `EntityDamageEvent`，可以读取伤害值与来源，也可以用 `cancel` 或 `context.cancelEvent()` 完全免除这次伤害。判定使用服务端算出的格挡减免量，所以背后受击等格挡未生效的情况不会触发；只有在不提供该数值的服务端上才退回举盾状态判断，那时背后受击也会算作格挡成功。
 
 ## 使用变量
 
